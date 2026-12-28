@@ -4,10 +4,15 @@ config.json
 .active
 .poll.pid
 .poll.flock
-.poll.lock/
+.poll.lock
 .watcher.pid
+.watchdog.pid
+.session_start
+.last_heartbeat
+.runtime.env
 .last_update_id
 .pending_voice.txt
+.pending_voice_*
 .voice_result*
 .tmp_voice_*/
 terminal.log
