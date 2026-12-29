@@ -82,6 +82,35 @@ log() {
   echo "$(date '+%Y-%m-%d %H:%M:%S') $1" >> "$LOG_FILE"
 }
 
+# Types a message into the terminal and logs the result. Logs the length only:
+# messages can contain passwords or other private text.
+type_logged() {
+  local KIND="$1" TEXT="$2" OUT RC=0
+  OUT=$("$SCRIPT_DIR/type-to-terminal.sh" "$TEXT" 2>&1) || RC=$?
+  log "$KIND typed: ${#TEXT} chars, rc=${RC}${OUT:+, ${OUT:0:200}}"
+}
+
+# Removes terminal escape sequences
+strip_escapes() {
+  sed "s/$(printf '\033')\[[0-9;]*[A-Za-z]//g"
+}
+
+# Saves a message for check-inbox.sh, because typing can fail without an error.
+# The name starts with the time and a counter, so messages are read in order.
+# macOS mktemp only fills in X's at the very end of the name, so .txt is added
+# afterwards; until then check-inbox.sh can't see a half-written file.
+INBOX_SEQ=0
+write_inbox() {
+  local KIND="$1" TEXT="$2" TMP
+  INBOX_SEQ=$((INBOX_SEQ + 1))
+  mkdir -p "$RTVT_DIR/inbox"
+  if TMP=$(mktemp "$RTVT_DIR/inbox/$(date +%Y%m%d%H%M%S)_$(printf '%06d' "$INBOX_SEQ")_${KIND}_XXXXXX" 2>/dev/null) \
+    && printf '%s' "$TEXT" | strip_escapes > "$TMP" && mv "$TMP" "$TMP.txt"; then
+    return 0
+  fi
+  log "INBOX: could not save a $KIND message"
+}
+
 OFFSET=0
 if [ -f "$OFFSET_FILE" ]; then
   # Validate offset is a positive integer
@@ -334,7 +363,8 @@ for m in messages:
     while IFS= read -r MSG; do
       [ -z "$MSG" ] && continue
 
-      # Truncate long messages
+      # Truncate long messages (the inbox gets the full text)
+      FULL_MSG="$MSG"
       MSG="${MSG:0:$MAX_MSG_LENGTH}"
 
       if [ "$MSG" = "__ESCAPE__" ]; then
@@ -451,8 +481,10 @@ Press ❌ 3. No to cancel" \
             INSTRUCTION="Please read this file: ${LOCAL_PATH}"
           fi
           [ -n "$CAPTION" ] && INSTRUCTION="$INSTRUCTION — ${CAPTION}"
-          "$SCRIPT_DIR/type-to-terminal.sh" "$INSTRUCTION" 2>/dev/null || true
+          type_logged FILE "$INSTRUCTION"
+          write_inbox file "$INSTRUCTION"
         else
+          log "FILE download failed"
           tg_curl "sendMessage" \
             -d chat_id="${TELEGRAM_CHAT_ID}" \
             -d text="❌ Failed to download file" > /dev/null 2>&1
@@ -478,8 +510,10 @@ Press ❌ 3. No to cancel" \
             -d disable_notification=true > /dev/null 2>&1
           INSTRUCTION="Please look at this screenshot: ${LOCAL_PATH}"
           [ -n "$CAPTION" ] && INSTRUCTION="$INSTRUCTION — ${CAPTION}"
-          "$SCRIPT_DIR/type-to-terminal.sh" "$INSTRUCTION" 2>/dev/null || true
+          type_logged PHOTO "$INSTRUCTION"
+          write_inbox photo "$INSTRUCTION"
         else
+          log "PHOTO download failed"
           tg_curl "sendMessage" \
             -d chat_id="${TELEGRAM_CHAT_ID}" \
             -d text="❌ Failed to download image" > /dev/null 2>&1
@@ -494,29 +528,12 @@ Press ❌ 3. No to cancel" \
             --data-urlencode "text=🚫 Blocked: potentially dangerous command detected" \
             > /dev/null 2>&1
         else
-          "$SCRIPT_DIR/type-to-terminal.sh" "$MSG" 2>/dev/null || true
+          type_logged TEXT "$MSG"
+          # Claude reads the inbox and acts on it, so check the part that wasn't typed too
+          is_dangerous "$FULL_MSG" || write_inbox msg "$FULL_MSG"
         fi
       fi
       sleep 1
-    done < <(echo "$RESULT" | tail -n +2)
-
-    # Write to inbox as backup (errors must not crash the daemon)
-    # Skip internal tags — photos, files, voice are already handled above
-    while IFS= read -r MSG; do
-      [ -z "$MSG" ] && continue
-      [ "$MSG" = "__ESCAPE__" ] && continue
-      [ "$MSG" = "__IGNORE__" ] && continue
-      [[ "$MSG" == __PHOTO__* ]] && continue
-      [[ "$MSG" == __FILE__* ]] && continue
-      [[ "$MSG" == __VOICE__* ]] && continue
-      [[ "$MSG" == __STOP__* ]] && continue
-      [[ "$MSG" == __START__* ]] && continue
-      mkdir -p "$RTVT_DIR/inbox"
-      INBOX_FILE=$(mktemp "$RTVT_DIR/inbox/msg_XXXXXXXXXX.txt" 2>/dev/null) || continue
-      chmod 600 "$INBOX_FILE"
-      # Strip terminal escape sequences before writing
-      _ESC=$(printf '\033')
-      printf '%s' "$MSG" | sed "s/${_ESC}\[[0-9;]*[A-Za-z]//g" > "$INBOX_FILE"
     done < <(echo "$RESULT" | tail -n +2)
 
     # ACK only after all messages processed. If we crashed mid-loop, restart
